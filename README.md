@@ -26,25 +26,55 @@ gateway or an orchestrator.
 
 ![Concord dashboard](docs/images/dashboard-light.png)
 
-## Architecture (target)
+## Architecture
 
+```mermaid
+flowchart TD
+    G[Gateway simulators A, B, C] -->|webhooks: duplicated, late, reordered, dropped| I[Ingestion<br/>verify HMAC, archive, dedupe]
+    I --> S3[(S3 raw log)]
+    I --> Q[[SQS FIFO<br/>group per payment]]
+    Q --> E[State engine]
+    E -->|state, event and outbox in one transaction| D[(DynamoDB)]
+    R[Resolver] -->|polls status API| G
+    R -->|apply, verify or correct| E
+    D -->|Streams| W[Delivery worker]
+    W --> M[Merchant backend]
+    V[Divergence detector] --- G
+    V --- D
+    V --- M
+    V --> H[Incidents and dashboard]
 ```
-Gateway simulators A/B/C ──webhooks (dup / late / reordered / dropped)──┐
-                                                                       v
-             API Gateway + Ingest Lambda (verify HMAC, archive to S3, dedup, ack)
-                                                                       v
-                                  SQS FIFO (message group = payment_id)
-                                                                       v
-     State engine (canonical state machine, DynamoDB conditional writes, versioning)
-        │                     │ unknown / stuck                       │ final state (+ outbox, one txn)
-        │                     v                                       v
-        │      Resolver (backoff polling of status API)     DynamoDB Streams -> delivery worker
-        │                                                              v
-        v                                               Merchant backend (dedupes by key)
-  Divergence detector (gateway vs Concord vs merchant order DB)
-        v
-  AI layer (Python/FastAPI + Bedrock)
+
+The AI layer (phase 5) is planned and not built.
+
+### Payment lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> CREATED
+    CREATED --> PENDING
+    PENDING --> AUTHORIZED
+    PENDING --> UNKNOWN
+    PENDING --> FAILED
+    UNKNOWN --> AUTHORIZED
+    UNKNOWN --> CAPTURED
+    UNKNOWN --> FAILED
+    AUTHORIZED --> CAPTURED
+    AUTHORIZED --> FAILED
+    CAPTURED --> SETTLED
+    CAPTURED --> REFUNDED
+    SETTLED --> REFUNDED
 ```
+
+### Key decisions
+
+| Problem | Decision |
+|---|---|
+| A gateway retries, so events repeat | Claim each event before queueing it; answer 200 only once it is durable |
+| Events arrive out of order | Never order by timestamp. A claim ahead on a legal path is applied, one behind is ignored, one on another branch is flagged |
+| Webhooks are lost or wrong | The resolver asks the gateway's status API and applies or corrects through the same conditional write |
+| Exactly-once delivery is impossible | Deliver at least once through a transactional outbox; the merchant deduplicates, giving exactly-once effect |
+| Merchant and money disagree | Compare gateway, Concord and merchant order, then classify and score each mismatch |
 
 ## Repository layout
 
